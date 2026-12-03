@@ -11,7 +11,7 @@ is saved as CSV files for your report and for assessment.
 
 ## Install
 
-Pick **one** of these. Both come from the
+Pick **one** of these. All three come from the
 [Releases page](https://github.com/Dkaka/COMP0219_Tutorials/releases) (*Assets* of the latest *Wind Tunnel Logger* release).
 
 **A. Windows, no Python needed.** Download `WindTunnelLogger.exe` and double-click it.
@@ -21,10 +21,10 @@ code-signed.
 **B. Any system (Windows, macOS, Linux) with Python 3.9 or newer.** Install from the release's `.whl` file:
 
 ```bash
-python -m pip install https://github.com/Dkaka/COMP0219_Tutorials/releases/download/wind-tunnel-logger-v1.0.1/wind_tunnel_logger-1.0.1-py3-none-any.whl
+python -m pip install https://github.com/Dkaka/COMP0219_Tutorials/releases/download/wind-tunnel-logger-v1.1.0/wind_tunnel_logger-1.1.0-py3-none-any.whl
 ```
 
-(Or download the `.whl` file and run `python -m pip install wind_tunnel_logger-1.0.1-py3-none-any.whl` in that
+(Or download the `.whl` file and run `python -m pip install wind_tunnel_logger-1.1.0-py3-none-any.whl` in that
 folder.) On macOS/Linux, use `python3` instead of `python`. Then start the program:
 
 ```bash
@@ -33,6 +33,11 @@ wind-tunnel-logger
 
 If that command isn't found, use `python -m wind_tunnel_logger` instead. To update to a newer release, run the
 same `pip install` line with the new link.
+
+**C. Mac with Apple silicon (M1 or newer) and macOS 14 or newer, no Python needed.** Download
+`Wind-Tunnel-Logger-1.1.0-macOS-arm64.zip`, double-click it and drag *Wind Tunnel Logger* into *Applications*. The
+first time, macOS blocks it: click *Done*, open *System Settings → Privacy & Security*, click *Open Anyway* and
+confirm. On macOS 14, Control-click the app and choose *Open* instead.
 
 Nothing else to install: you **don't need TecQuipment's VDAS software**. Wind Tunnel Logger talks to the
 tunnel's VDAS box directly (close the VDAS software if it's open).
@@ -55,8 +60,9 @@ off, ...).
 **No tunnel?** Set *Ground truth* to **Simulated (bench test)**. That lets you check your board's connection,
 stream rate and logging at home; the simulated speed is not real wind.
 
-**Using a Mac or Linux?** Install with pip (option B). Reading the tunnel should work there too, but it has
-only been tested on Windows. If it doesn't, plug your board into a teammate's Windows laptop at the tunnel.
+**Using a Mac or Linux?** On a Mac, use option C or B; on Linux, use option B. Reading the tunnel has been
+tested on Windows and on a Mac. On Linux it should work too, but it has not been tested at the tunnel. If it
+doesn't work, plug your board into a teammate's laptop at the tunnel.
 
 **Wood tunnel (GIGA pitot tube).** While its WindSpeedGiga (Arduino GIGA R1) is plugged in, *Ground truth* also
 offers **GIGA pitot tube (COMx)**. The program sends it its calibration (LEQ 102.177 m, C 1; it forgets LEQ when it
@@ -66,10 +72,14 @@ pick it: it zeroes itself on the board. Its runs end in `_giga`.
 ### Your board must
 
 - appear as a USB serial port (a NUCLEO does);
-- print **one speed in m/s per line**, e.g. `printf("%.3f\r\n", v);`;
+- print **one speed in m/s per line**, e.g. `printf("%.3f\r\n", v);`. From version 1.1.0 (Part 2), a line may
+  also carry your uncertainty after the speed, both in m/s: `5.237,0.084`;
 - stream at **200 Hz**, at **115200 baud**.
 
 The rate you achieve is shown under your reading. It turns red if it's too slow or if a line isn't a number.
+
+**Raspberry Pi 5 or CM5 development kit?** Connect it to the laptop with the Adafruit USB to TTL serial cable, as
+described in [pi_serial_cable](https://github.com/Dkaka/COMP0219_Tutorials/tree/main/pi_serial_cable).
 
 ## Saved files
 

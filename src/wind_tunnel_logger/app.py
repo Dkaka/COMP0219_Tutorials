@@ -14,8 +14,10 @@ The tunnel's VDAS box is read directly with hidapi (vdas_afa5.py), which also se
 to stream: TecQuipment's VDAS software isn't needed (and should be closed). hidapi works on Windows, macOS and
 Linux; it has been tested on Windows.
 
-Student board: one speed in m/s per line ("3.42" or "...,3.42") on a USB serial port. The WindSpeedGiga
-prototype's data line (seq,t_us,dp_raw_pa,dp_pa,v_mps,temp_c,flags) is also understood.
+Student board: one line per sample on a USB serial port: a speed in m/s ("3.42"), or (since 1.1.0, for Part 2) a
+speed and its uncertainty, both in m/s ("3.42,0.08"). A line with two numbers is always read as speed,uncertainty;
+other comma-separated lines are read by their last number, as in 1.0. The uncertainty is saved, never scored here.
+The WindSpeedGiga prototype's data line (seq,t_us,dp_raw_pa,dp_pa,v_mps,temp_c,flags) is also understood.
 
 A WindSpeedGiga pitot tube (Arduino GIGA R1, see the windspeed-giga repo) can also be the ground truth: while one is
 plugged in, "Ground truth" offers it. It boots with LEQ 0 (readings 50-60 % low), so its LEQ and C are sent after
@@ -72,6 +74,7 @@ ST_COLOR = (230, 70, 230)
 LOG_HEADER = [
     "timestamp_iso", "timestamp_epoch", "t_rel_s", "device_name", "port", "value_raw_mps",
     "value_clipped_mps", "expected_error_pct", "cov_lower_mps", "cov_upper_mps", "pa_raw", "pa_corrected",
+    "uncertainty_mps",          # the student's own uncertainty (1.1.0), empty for the tunnel and for one-number lines
 ]
 
 DEFAULT_CONFIG = {
@@ -95,10 +98,11 @@ HELP_TEXT = f"""<h3>{APP_NAME} {VERSION}</h3>
 <li>When the tunnel data arrives (a few seconds), the program zeroes it: wait until the status line shows
     <i>tunnel offset</i> (or <i>GIGA zero</i>).</li>
 <li>Enter today's <b>pressure</b> and <b>air temperature</b>, and your <b>team</b> name.</li>
-<li>Plug in your board, pick its <b>port</b> (COMx on Windows, /dev/tty.usbmodem... on a Mac) and press
-    <b>Connect</b>.
-    Your board must print <b>one speed in m/s per line</b>, at <b>200 Hz</b>, <b>115200 baud</b>.
-    The rate you achieve is shown under your reading.</li>
+<li>Plug in your board, pick its <b>port</b> (COMx on Windows, /dev/cu.usbmodem... or /dev/cu.usbserial... on a
+    Mac) and press <b>Connect</b>.
+    Your board must print <b>one speed in m/s per line</b>, or <b>a speed and its uncertainty</b>, both in m/s
+    (for example <tt>5.237,0.084</tt>), at <b>200 Hz</b>, <b>115200 baud</b>.
+    The rate you achieve, and your uncertainty, are shown under your reading.</li>
 <li>Start the fan, press <b>Start Logging</b>, run your test, then <b>Stop &amp; Save</b>.</li>
 <li><b>Plot run</b> shows any saved run. <b>Open logs folder</b> shows the files.</li>
 </ol>
@@ -139,9 +143,10 @@ def cmd_number(x):
 
 def align(gt, st, tol_s):
     """Pair each VDAS sample with the nearest student sample within tol_s.
-    gt, st: lists of (epoch_s, mps). Returns [(epoch_s, gt_mps, student_mps or None)]."""
+    gt: list of (epoch_s, mps); st: list of (epoch_s, mps, uncertainty_mps or nan).
+    Returns [(epoch_s, gt_mps, student_mps or None, student_uncertainty_mps or None)]."""
     st = sorted(st)
-    st_t = [t for t, _ in st]
+    st_t = [p[0] for p in st]
     out = []
     for t, v in gt:
         i = bisect.bisect_left(st_t, t)
@@ -150,7 +155,11 @@ def align(gt, st, tol_s):
             if 0 <= j < len(st_t) and abs(st_t[j] - t) <= tol_s:
                 if best is None or abs(st_t[j] - t) < abs(st_t[best] - t):
                     best = j
-        out.append((t, v, st[best][1] if best is not None else None))
+        if best is None:
+            out.append((t, v, None, None))
+        else:
+            u = st[best][2]
+            out.append((t, v, st[best][1], None if math.isnan(u) else u))
     return out
 
 
@@ -291,7 +300,10 @@ class VdasSource(QtCore.QObject):
         except Exception as e:
             self._reader = None
             hint = " - close TecQuipment's VDAS software (it isn't needed)" if vdas_software_running() else ""
-            self.status.emit(f"{e}{hint}; retrying - check its USB cable and the tunnel's instrument power")
+            if "in use by another program" in str(e):
+                self.status.emit(f"{e}{hint}; retrying")
+            else:
+                self.status.emit(f"{e}{hint}; retrying - check its USB cable and the tunnel's instrument power")
 
     def _close_reader(self):
         try:
@@ -421,7 +433,7 @@ class SerialLines(QtCore.QThread):
 
 class StudentSerial(SerialLines):
     """Student board on a serial port."""
-    sample = QtCore.Signal(float, float)    # epoch s, m/s
+    sample = QtCore.Signal(float, float, float)     # epoch s, m/s, uncertainty m/s (nan: the line had none)
     temp = QtCore.Signal(float)             # GIGA sensor temperature, degC
 
     def __init__(self, port, baud, giga_cmds, parent=None):
@@ -451,6 +463,7 @@ class StudentSerial(SerialLines):
                 self.status.emit(f"GIGA {line[5:]}")
             return
         fields = line.split(",")
+        unc = math.nan
         try:
             if len(fields) == 7:        # WindSpeedGiga data line
                 if not self._hello and not self._asked_info:
@@ -460,13 +473,17 @@ class StudentSerial(SerialLines):
                     return
                 self.temp.emit(float(fields[5]))
                 value = float(fields[4])
+            elif len(fields) == 2:      # speed,uncertainty (Part 2, since 1.1.0)
+                value, unc = float(fields[0]), float(fields[1])
+                if not unc >= 0:        # negative or nan
+                    raise ValueError
             else:
                 value = float(fields[-1])
         except ValueError:
             self.bad_lines += 1
             self.last_bad = line[:40]
             return
-        self.sample.emit(now, value)
+        self.sample.emit(now, value, unc)
 
     def _send_giga_settings(self, ser):
         cmds = list(self._giga_cmds())
@@ -599,7 +616,7 @@ class GigaSource(SerialLines):
 
 class FakeStudent(QtCore.QThread):
     """Simulated student sensor at rate_hz (only for --demo / the smoke test)."""
-    sample = QtCore.Signal(float, float)
+    sample = QtCore.Signal(float, float, float)
     temp = QtCore.Signal(float)
     status = QtCore.Signal(str)
     port = "SIMULATED-STUDENT"
@@ -620,7 +637,7 @@ class FakeStudent(QtCore.QThread):
             for _ in range(due - sent):
                 t = time.time()
                 v += 0.05 * (0.95 * demo_speed(t) + 0.2 - v)
-                self.sample.emit(t, v + random.gauss(0, 0.15))
+                self.sample.emit(t, v + random.gauss(0, 0.15), 0.15)
             sent = due
 
     def stop(self):
@@ -642,7 +659,8 @@ class RunPlotWindow(QtWidgets.QWidget):
         if not f_al.exists():
             raise FileNotFoundError(f"not found: {f_al}")
         tv, vv = read_csv_columns(f_vdas, "timestamp_epoch", "value_raw_mps") if f_vdas.exists() else ([], [])
-        ts, vs = read_csv_columns(f_st, "timestamp_epoch", "value_raw_mps") if f_st.exists() else ([], [])
+        ts, vs, us = (read_csv_columns(f_st, "timestamp_epoch", "value_raw_mps", "uncertainty_mps") if f_st.exists()
+                      else ([], [], []))
         gt, st = read_csv_columns(f_al, "ground_truth_mps", "student_mps")
         t0 = min([a[0] for a in (tv, ts) if len(a)], default=0.0)
         ok = ~np.isnan(gt) & ~np.isnan(st)
@@ -666,6 +684,11 @@ class RunPlotWindow(QtWidgets.QWidget):
         p1.setLabel("left", "Speed", units="m/s")
         p1.setLabel("bottom", "Time", units="s")
         if len(ts):
+            if np.isfinite(us).any():       # the student's own uncertainty (1.1.0 runs that sent one)
+                du = np.nan_to_num(us, nan=0.0)
+                lo = p1.plot(np.asarray(ts) - t0, vs - du, pen=pg.mkPen(None))
+                hi = p1.plot(np.asarray(ts) - t0, vs + du, pen=pg.mkPen(None))
+                p1.addItem(pg.FillBetweenItem(lo, hi, brush=pg.mkBrush(*ST_COLOR, 70)))
             p1.plot(np.asarray(ts) - t0, vs, pen=pg.mkPen(ST_COLOR, width=1), name=student_name)
         if len(tv):     # the tunnel's few readings a second as dots; the GIGA's 100 a second as a line
             dots = {} if giga else dict(symbol="o", symbolSize=4, symbolBrush=GT_COLOR, symbolPen=None)
@@ -716,6 +739,8 @@ class MainWindow(QtWidgets.QMainWindow):
         n = max(int(ui["max_points"]), int(self.window_s * self.target_hz * 1.3))
         self.gt_t, self.gt_v = collections.deque(maxlen=n), collections.deque(maxlen=n)
         self.st_t, self.st_v = collections.deque(maxlen=n), collections.deque(maxlen=n)
+        self.st_u = collections.deque(maxlen=n)     # the student's uncertainty (nan where the line had none)
+        self.last_u = math.nan
         self.last_vdas = self.last_st = None
         self.giga_temp = None
         self.offset = None
@@ -750,7 +775,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 w.setEnabled(False)
             self._start_student(FakeStudent(self, self.target_hz))
         elif self.settings.value("port", ""):
-            self.toggle_student()
+            remembered = self.settings.value("port", "")
+            if remembered in {p.device for p in serial.tools.list_ports.comports()}:
+                self.toggle_student()       # the board from last time is plugged in: connect to it again
+            else:                           # don't lock the port list on a board that isn't there
+                self.student_status = f"{remembered}, used last time, is not plugged in"
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -858,6 +887,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c_lo = self.plot.plot(pen=dash)
         self.c_hi = self.plot.plot(pen=dash)
         self.plot.addItem(pg.FillBetweenItem(self.c_lo, self.c_hi, brush=pg.mkBrush(*GT_COLOR, 60)))
+        self.c_su_lo = self.plot.plot(pen=pg.mkPen(None))
+        self.c_su_hi = self.plot.plot(pen=pg.mkPen(None))
+        self.plot.addItem(pg.FillBetweenItem(self.c_su_lo, self.c_su_hi, brush=pg.mkBrush(*ST_COLOR, 70)))
         self.c_st = self.plot.plot(pen=pg.mkPen(ST_COLOR, width=2), name="Your sensor")
         self.plot.setYRange(self.min_speed, self.min_speed + 10, padding=0)
         self.refresh_ports()
@@ -1048,6 +1080,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.student_reader = reader
         self.st_t.clear()
         self.st_v.clear()
+        self.st_u.clear()
+        self.last_u = math.nan
         self.last_st = None
         reader.start()
 
@@ -1147,7 +1181,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _clip(self, v):
         return min(max(v, self.min_speed), self.max_speed)
 
-    def _row(self, t, name, port, value, gt, pa_raw="", pa=""):
+    def _row(self, t, name, port, value, gt, pa_raw="", pa="", unc=math.nan):
         clipped = self._clip(value)
         err_pct = lo = hi = ""
         vabs = abs(value)
@@ -1157,7 +1191,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lo = f"{max(self.min_speed, clipped - dv):.6f}"
             hi = f"{clipped + dv:.6f}"
         return [iso(t), f"{t:.6f}", f"{t - self.t0:.6f}", name, port, f"{value:.6f}", f"{clipped:.6f}",
-                err_pct, lo, hi, pa_raw, pa]
+                err_pct, lo, hi, pa_raw, pa, "" if math.isnan(unc) else f"{unc:.6f}"]
 
     @QtCore.Slot(float, float)
     def on_vdas(self, t, pa_raw):
@@ -1187,14 +1221,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.rows_gt.append(self._row(t, self.gt_device, self.vdas.port_name, v, True, pa_raw_text, pa_text))
             self.pairs_gt.append((t, v))
 
-    @QtCore.Slot(float, float)
-    def on_student(self, t, v):         # up to 200+ times a second: labels are updated in refresh()
+    @QtCore.Slot(float, float, float)
+    def on_student(self, t, v, u):      # up to 200+ times a second: labels are updated in refresh()
         self.last_st = t
+        self.last_u = u
         self.st_t.append(t - self.t0)
         self.st_v.append(self._clip(v))
+        self.st_u.append(u)
         if self.logging:
-            self.rows_st.append(self._row(t, self.student_name, self.student_port, v, False))
-            self.pairs_st.append((t, v))
+            self.rows_st.append(self._row(t, self.student_name, self.student_port, v, False, unc=u))
+            self.pairs_st.append((t, v, u))
 
     # ---- plot + status
 
@@ -1217,6 +1253,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.c_lo.setData([], [])
             self.c_hi.setData([], [])
         self.c_st.setData(ts, vs)
+        us = np.array(self.st_u, dtype=float)
+        if us.size == ts.size and np.isfinite(us).any():
+            du = np.nan_to_num(us, nan=0.0)
+            self.c_su_lo.setData(ts, vs - du)
+            self.c_su_hi.setData(ts, vs + du)
+        else:
+            self.c_su_lo.setData([], [])
+            self.c_su_hi.setData([], [])
         if ts.size:
             self._update_student_readout(now, ts, vs)
         latest = max((a[-1] for a in (tg, ts) if a.size), default=None)
@@ -1236,6 +1280,8 @@ class MainWindow(QtWidgets.QMainWindow):
         span = min(RATE_WINDOW_S, t_rel - ts[0])
         text = self.student_port
         bad = False
+        if not math.isnan(self.last_u):
+            text += f"   \u00b1 {self.last_u:.3f} m/s"
         if self.giga_temp:
             text += f"   T {self.giga_temp:.1f} C"
         if span > 1.0:
@@ -1244,7 +1290,7 @@ class MainWindow(QtWidgets.QMainWindow):
             bad = rate < 0.98 * self.target_hz
         r = self.student_reader
         if r is not None and r.bad_lines:
-            text += f"   {r.bad_lines} lines not a number (last: {r.last_bad!r})"
+            text += f"   {r.bad_lines} lines not understood (last: {r.last_bad!r})"
             bad = True
         self.lbl_st_sub.setText(text)
         self.lbl_st_sub.setStyleSheet("color: #c00;" if bad else "color: #666;")
@@ -1281,7 +1327,8 @@ class MainWindow(QtWidgets.QMainWindow):
             lines.append(f"Your board: not connected - pick its port and press Connect "
                          f"({self.student_status or 'idle'})")
         elif self.last_st is None or now - self.last_st > STALE_S:
-            lines.append(f"NO DATA from your board - {self.student_status or 'waiting'}")
+            hint = " - press Disconnect to choose another port" if "cannot open" in self.student_status else ""
+            lines.append(f"NO DATA from your board - {self.student_status or 'waiting'}{hint}")
             bad = True
         cut = now - self.t0 - self.mean_s
         mg, ms = vg[tg >= cut], vs[ts >= cut]
@@ -1377,9 +1424,11 @@ class MainWindow(QtWidgets.QMainWindow):
             f = base.with_name(base.name + "_aligned.csv")
             with open(f, "w", newline="", encoding="utf-8") as fh:
                 w = csv.writer(fh)
-                w.writerow(["timestamp_iso", "timestamp_epoch", "ground_truth_mps", "student_mps"])
-                for t, g, s in aligned:
-                    w.writerow([iso(t), f"{t:.6f}", f"{g:.6f}", "" if s is None else f"{s:.6f}"])
+                w.writerow(["timestamp_iso", "timestamp_epoch", "ground_truth_mps", "student_mps",
+                            "student_uncertainty_mps"])
+                for t, g, s, u in aligned:
+                    w.writerow([iso(t), f"{t:.6f}", f"{g:.6f}", "" if s is None else f"{s:.6f}",
+                                "" if u is None else f"{u:.6f}"])
             files.append(f)
         self.last_run = base
         return files

@@ -15,6 +15,7 @@ Protocol (from Alex's afa5_reader.py, COMP0219 2026/27):
   - Keep-alive: the VDAS-F only streams while it gets a 2-byte output report (report id 0, then 0x01) about every
     600 ms; 0x00 tells it to stop. That is all the VDAS software did for us.
 """
+import sys
 import threading
 import time
 
@@ -28,6 +29,27 @@ HEARTBEAT_S = 0.6
 OVER_RANGE, UNDER_RANGE = 0x7FFF, 0xFFFF
 ACTIVE_S = 3.0              # a cell counts as reporting if it sent a pressure message this recently
 CHOOSE_WAIT_S = 1.5         # after the first pressure message, wait this long to see which cells report
+IN_USE = "tunnel's VDAS box is in use by another program"
+
+
+def _shared_open_on_macos():
+    """macOS: hidapi opens a HID device exclusively by default, and that fails while any other program has the VDAS
+    box open, even one that only watches USB devices (Logitech Options+ did, at the tunnel on 3 December 2026). Ask
+    for shared access instead. The binding has no Python call for it, so use the C function in its own library."""
+    if sys.platform != "darwin":
+        return
+    setter = getattr(hid, "hid_darwin_set_open_exclusive", None)
+    if setter is not None:
+        setter(0)
+        return
+    try:
+        import ctypes
+        lib = ctypes.CDLL(hid.__file__)
+        lib.hid_darwin_set_open_exclusive.argtypes = [ctypes.c_int]
+        lib.hid_darwin_set_open_exclusive.restype = None
+        lib.hid_darwin_set_open_exclusive(0)
+    except (OSError, AttributeError):
+        pass                            # an older hidapi: keep its default
 
 
 def decode(report):
@@ -65,10 +87,17 @@ class GroundTruthReader:
         self.last_report = 0.0          # time of the last USB report of any kind (for diagnostics)
         self._seen = [0.0] * 8          # time of the last pressure message from each cell (instance 0-7)
         self._first = 0.0               # time of the first pressure message from any cell
+        _shared_open_on_macos()
         self._dev = hid.device()
         try:
             self._dev.open(VENDOR_ID, PRODUCT_ID)
         except (OSError, IOError) as e:
+            try:
+                detail = self._dev.error() or ""
+            except Exception:
+                detail = ""
+            if "exclusive access" in detail or "already open" in detail:
+                raise RuntimeError(f"{IN_USE} - close any other Wind Tunnel Logger window or VDAS tool") from None
             raise RuntimeError(f"tunnel's VDAS box not found ({e})") from None
         self._listeners = []
         self._stop = threading.Event()
